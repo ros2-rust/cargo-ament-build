@@ -3,9 +3,11 @@
 use anyhow::{anyhow, bail, Context, Result};
 use cargo_manifest::{Manifest, Product, StringOrBool, Value};
 
+pub use ament_rs::{register_package, register_resource};
+
 use std::collections::HashSet;
 use std::ffi::OsString;
-use std::fs::{DirBuilder, File};
+use std::fs::DirBuilder;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
@@ -125,38 +127,6 @@ pub fn cargo(args: &[OsString], verb: &str) -> Result<Option<i32>> {
     Ok(exit_status.code())
 }
 
-/// Create an ament resource index marker file for a package
-///
-/// This function registers a package to ament by creating an empty marker file at
-/// `share/ament_index/resource_index` with the package name as filename.  
-///
-/// The presence of this file is used by ament and colcon to discover installed packages and other resources.
-/// For more information:
-/// - Design doc: https://github.com/ament/ament_cmake/blob/2366f15479e37d552d4e225f09ccef1c6ccc8c4e/ament_cmake_core/doc/resource_index.md
-/// - Reference implementation of CMake: https://github.com/ament/ament_cmake/blob/2366f15479e37d552d4e225f09ccef1c6ccc8c4e/ament_cmake_core/cmake/index/ament_index_register_resource.cmake
-pub fn create_package_marker(
-    install_base: impl AsRef<Path>,
-    marker_dir: &str,
-    package_name: &str,
-) -> Result<()> {
-    let mut path = install_base
-        .as_ref()
-        .join("share/ament_index/resource_index");
-    path.push(marker_dir);
-    DirBuilder::new()
-        .recursive(true)
-        .create(&path)
-        .with_context(|| {
-            format!(
-                "Failed to create package marker directory '{}'",
-                path.display()
-            )
-        })?;
-    path.push(package_name);
-    File::create(&path)
-        .with_context(|| format!("Failed to create package marker '{}'", path.display()))?;
-    Ok(())
-}
 
 /// Copies files or directories recursively.
 fn copy(src: impl AsRef<Path>, dest_dir: impl AsRef<Path>) -> Result<()> {
@@ -358,6 +328,71 @@ pub fn install_files_from_metadata(
     Ok(())
 }
 
+/// Register ament index resources declared under
+/// `[package.metadata.ros.ament_index_resources]`, mirroring CMake's
+/// `ament_index_register_resource(<type> [CONTENT <string>] [CONTENT_FILE <path>])`.
+///
+/// Each key in the table is an ament resource type (e.g. `test_resource` );
+/// each value is either the literal marker content as a string, or a
+/// table `{ content_file = "<path>" }` naming a file (relative to the directory
+/// containing `Cargo.toml`) whose contents are used verbatim as the marker
+/// content. The caller is responsible for formatting that content exactly as the
+/// resource type's consumer expects (e.g. `;`-joined vs. newline-terminated
+/// paths) — there is no single universal convention across resource types, so
+/// none is assumed here.
+///
+/// This does not install any files: resource types generally index files that
+/// also need installing under `share/<package_name>/`, `lib/<package_name>/` etc.
+/// — use `install_to_share`/`install_to_lib`/`install_to_include` (see
+/// [`install_files_from_metadata`]) for that.
+pub fn install_ament_index_resources(
+    install_base: impl AsRef<Path>,
+    package_path: impl AsRef<Path>,
+    package_name: &str,
+    metadata: Option<&Value>,
+) -> Result<()> {
+    let metadata_table = match metadata {
+        Some(Value::Table(tab)) => tab,
+        _ => return Ok(()),
+    };
+    let metadata_ros_table = match metadata_table.get("ros") {
+        Some(Value::Table(tab)) => tab,
+        _ => return Ok(()),
+    };
+    let resources_table = match metadata_ros_table.get("ament_index_resources") {
+        Some(Value::Table(tab)) => tab,
+        Some(_) => bail!("The [package.metadata.ros.ament_index_resources] entry is not a table"),
+        None => return Ok(()),
+    };
+
+    for (resource_type, entry) in resources_table {
+        let content = match entry {
+            Value::String(content) => content.clone(),
+            Value::Table(tab) => match tab.get("content_file") {
+                Some(Value::String(rel_path)) => {
+                    let path = package_path.as_ref().join(rel_path);
+                    std::fs::read_to_string(&path).with_context(|| {
+                        format!(
+                            "Could not read content_file '{}' for [package.metadata.ros.ament_index_resources.{resource_type}]",
+                            path.display()
+                        )
+                    })?
+                }
+                _ => bail!(
+                    "[package.metadata.ros.ament_index_resources.{resource_type}] table must have a string 'content_file' entry"
+                ),
+            },
+            _ => bail!(
+                "[package.metadata.ros.ament_index_resources.{resource_type}] must be a string, or a table with a 'content_file' entry"
+            ),
+        };
+
+        register_resource(&install_base, resource_type, package_name, &content)
+            .with_context(|| format!("Failed to register resource '{resource_type}' for package '{package_name}'"))?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -366,20 +401,6 @@ mod tests {
     use std::io::Write;
     use tempfile::tempdir;
 
-    #[test]
-    fn test_create_package_marker() -> Result<()> {
-        let tmp = tempdir()?;
-        let install_base = tmp.path();
-
-        create_package_marker(install_base, "packages", "test_package")?;
-
-        let marker_path =
-            install_base.join("share/ament_index/resource_index/packages/test_package");
-
-        assert!(marker_path.exists());
-        assert!(marker_path.is_file());
-        Ok(())
-    }
 
     #[test]
     fn test_copy_recursive() -> Result<()> {
@@ -555,6 +576,75 @@ mod tests {
         install_files_from_metadata(&install_base, &package_path, "pkg", Some(&metadata_table))?;
 
         assert!(install_base.join("share/pkg/launch/robot.py").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn test_install_ament_index_resources_literal_content() -> Result<()> {
+        let tmp = tempdir()?;
+        let package_path = tmp.path().join("pkg");
+        let install_base = tmp.path().join("install");
+        std::fs::create_dir_all(&package_path)?;
+
+        /* Create serialized metadata akin to:
+        ```toml
+        [package.metadata.ros.ament_index_resources]
+        test_resource = "module/foo.yaml"
+        ```
+        */
+        let ament_index_resources: HashMap<&str, Value> =
+            HashMap::from([("test_resource", Value::from("module/foo.yaml"))]);
+        let ros_table: HashMap<&str, Value> =
+            HashMap::from([("ament_index_resources", Value::from(ament_index_resources))]);
+        let metadata_table_entries: HashMap<&str, Value> =
+            HashMap::from([("ros", Value::from(ros_table))]);
+        let metadata_table = cargo_manifest::Value::from(metadata_table_entries);
+
+        install_ament_index_resources(&install_base, &package_path, "pkg", Some(&metadata_table))?;
+
+        assert_eq!(
+            std::fs::read_to_string(
+                install_base.join("share/ament_index/resource_index/test_resource/pkg")
+            )?,
+            "module/foo.yaml"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_install_ament_index_resources_content_file() -> Result<()> {
+        let tmp = tempdir()?;
+        let package_path = tmp.path().join("pkg");
+        let install_base = tmp.path().join("install");
+        std::fs::create_dir_all(&package_path)?;
+
+        let mut content_file = File::create(package_path.join("sound_manifest.txt"))?;
+        content_file.write_all(b"sounds/beep.wav\nsounds/click.ogg\n")?;
+
+        /* Create serialized metadata akin to:
+        ```toml
+        [package.metadata.ros.ament_index_resources]
+        sound = { content_file = "sound_manifest.txt" }
+        ```
+        */
+        let sound_entry: HashMap<&str, Value> =
+            HashMap::from([("content_file", Value::from("sound_manifest.txt"))]);
+        let ament_index_resources: HashMap<&str, Value> =
+            HashMap::from([("sound", Value::from(sound_entry))]);
+        let ros_table: HashMap<&str, Value> =
+            HashMap::from([("ament_index_resources", Value::from(ament_index_resources))]);
+        let metadata_table_entries: HashMap<&str, Value> =
+            HashMap::from([("ros", Value::from(ros_table))]);
+        let metadata_table = cargo_manifest::Value::from(metadata_table_entries);
+
+        install_ament_index_resources(&install_base, &package_path, "pkg", Some(&metadata_table))?;
+
+        assert_eq!(
+            std::fs::read_to_string(
+                install_base.join("share/ament_index/resource_index/sound/pkg")
+            )?,
+            "sounds/beep.wav\nsounds/click.ogg\n"
+        );
         Ok(())
     }
 }
